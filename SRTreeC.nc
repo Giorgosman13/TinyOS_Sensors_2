@@ -52,13 +52,18 @@ implementation
 	uint8_t previousMeasurement = 0;
 	uint8_t localMeasurement = 0;
 
-	//Arrays to store the data received from each child
+	uint16_t currentEpoch = 0;
+
+	// Prime number for encryption
+	mpz_t primeP;
+	bool isPrimeInit = FLASE;
+
+	// Child aggregation tables (stores latest encrypted packet per direct child)
 	uint16_t childrenIDs[MAX_CHILDREN];
-	uint16_t childrenSum[MAX_CHILDREN];
-	uint32_t childrenSumSquared[MAX_CHILDREN];
-	uint8_t childrenNum[MAX_CHILDREN];
-	uint8_t childrenMax[MAX_CHILDREN];
-	uint8_t lastChild = 0; //Number of active children of the node
+	uint8_t childrenCipher[MAX_CHILDREN][32];
+	uint64_t childrenMask[MAX_CHILDREN];
+	bool childReported[MAX_CHILDREN];
+	uint8_t lastChild = 0;
 
 	bool isFirstEpoch = TRUE; //a bool to know if its the first epoch so we can initiliaze the random values
 
@@ -85,6 +90,86 @@ implementation
 	task void sendMyMSGTask();
 	task void receiveMyTask();
 
+	//Initialize prime if not already initialized
+	void initPrime() {
+		if (!isPrimeInit) {
+			mpz_t base;
+			mpz_init(base);
+			mpz_init(primeP);
+			mpz_ui_pow_ui(base, 2, 255);
+			mpz_nextprime(primeP, base);
+			mpz_clear(base);
+			isPrimeInit = TRUE;
+		}
+	}
+
+	// Derive shared epoch master key: K_t = HMAC-SHA256(MasterKey, epoch) mod p
+	void computeEpochMasterKey(uint16_t epoch, mpz_t outKt) {
+		char master_key[32];
+		unsigned char hash[32];
+		unsigned int hash_len = 32;
+
+		memset(master_key, 0, sizeof(master_key));
+		memset(hash, 0, sizeof(hash));
+		sprintf(master_key, "Master key for SIES");
+
+		HMAC(EVP_sha256(), master_key, sizeof(master_key),
+		     (uint8_t *)&epoch, sizeof(epoch),
+		     hash, &hash_len);
+
+		mpz_import(outKt, 32, -1, 1, -1, 0, hash);
+		mpz_mod(outKt, outKt, primeP);
+		if (mpz_cmp_ui(outKt, 0) == 0) {
+			mpz_set_ui(outKt, 1); // K_t must be non-zero to have an inverse mod p
+		}
+	}
+
+	// Derive node epoch key k_{i,t} and 20-byte secret share SS_{i,t}
+	void computeNodeKeys(uint16_t nodeid, uint16_t epoch, mpz_t outKit, mpz_t outSS) {
+		char local_key[32];
+		unsigned char local_epoch_key[32];
+		unsigned char secret_share[20];
+		unsigned int key_len = 32;
+		unsigned int ss_len = 20;
+
+		memset(local_key, 0, sizeof(local_key));
+		memset(local_epoch_key, 0, sizeof(local_epoch_key));
+		memset(secret_share, 0, sizeof(secret_share));
+
+		sprintf(local_key, "Local key for node %u", nodeid);
+
+		// k_{i,t} = HMAC-SHA256(k_i, epoch)
+		HMAC(EVP_sha256(), local_key, sizeof(local_key),
+		     (uint8_t *)&epoch, sizeof(epoch),
+		     local_epoch_key, &key_len);
+
+		// SS_{i,t} = HMAC-SHA1(k_{i,t}, epoch)
+		HMAC(EVP_sha1(), local_epoch_key, sizeof(local_epoch_key),
+		     (uint8_t *)&epoch, sizeof(epoch),
+		     secret_share, &ss_len);
+
+		mpz_import(outKit, 32, -1, 1, -1, 0, local_epoch_key);
+		mpz_mod(outKit, outKit, primeP);
+
+		mpz_import(outSS, 20, -1, 1, -1, 0, secret_share);
+	}
+
+	int16_t findChildId(uint16_t id) {
+		int16_t i;
+		for (i = 0; i < lastChild; i++) {
+			if (childrenIDs[i] == id) {
+				return i;
+			}
+		}
+		if (lastChild == MAX_CHILDREN) {
+			return -1;
+		}
+		childrenIDs[lastChild] = id;
+		memset(childrenCipher[lastChild], 0, 32);
+		childrenMask[lastChild] = 0;
+		childReported[lastChild] = FALSE;
+		return lastChild++;
+	}
 	//Finds the child's index from the array and if it isnt found it initializes it on the list
 	//and puts it in a new spot if it doesnt fit it returns -1
 	int16_t findChildId(uint16_t id){
@@ -127,12 +212,17 @@ implementation
 	{
 		//Create the delay as the seed so we get a random seed
 		sim_time_t delay = sim_time() % 1024;
+		//Initialize the prime on boot
+		initPrime();
 
 		/////// arxikopoiisi radio kai serial
 		call RadioControl.start();
 		
 		setRoutingSendBusy(FALSE);
 		roundCounter =0;
+
+		currentEpoch = 0;
+
 		dbg("Boot", "random seed = %d\n", delay);
         		call SeedInit.init(delay);
 		
@@ -144,7 +234,7 @@ implementation
 			currentEpochDuration = ((call Random.rand16() % 8) +3)*10;
 			dbg("Boot", "epoch duration = %d\n", currentEpochDuration);
 			//The root randomly selects the query type from 1 to 4
-			currentQueryType = (call Random.rand16() % 4) +1; //4 diaforetika eidh mhnymatwn
+			currentQueryType = (call Random.rand16() % 3) +1; //3 diaforetika eidh mhnymatwn
 			dbg("Boot", "message type = %d\n", currentQueryType);
 			dbg("Boot", "curdepth = %d  ,  parentID= %d \n", curdepth , parentID);
 		}
