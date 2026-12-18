@@ -11,6 +11,8 @@
 
 //We set a number of max children per parent node so the code can run safely without overflow
 #define MAX_CHILDREN 64
+//We set a number of max nodes for the entire network
+#define MAX_NODES 64
 
 
 module SRTreeC
@@ -56,7 +58,7 @@ implementation
 
 	// Prime number for encryption
 	mpz_t primeP;
-	bool isPrimeInit = FLASE;
+	bool isPrimeInit = FALSE;
 
 	// Child aggregation tables (stores latest encrypted packet per direct child)
 	uint16_t childrenIDs[MAX_CHILDREN];
@@ -154,8 +156,9 @@ implementation
 		mpz_import(outSS, 20, -1, 1, -1, 0, secret_share);
 	}
 
-	int16_t findChildId(uint16_t id) {
-		int16_t i;
+	//New find child that initilizes the new values
+	int8_t findChildId(uint16_t id) {
+		int8_t i;
 		for (i = 0; i < lastChild; i++) {
 			if (childrenIDs[i] == id) {
 				return i;
@@ -170,28 +173,6 @@ implementation
 		childReported[lastChild] = FALSE;
 		return lastChild++;
 	}
-	//Finds the child's index from the array and if it isnt found it initializes it on the list
-	//and puts it in a new spot if it doesnt fit it returns -1
-	int16_t findChildId(uint16_t id){
-		int16_t i;
-
-		for (i = 0; i<lastChild; i++){
-			if(childrenIDs[i] == id){
-				return i;
-			}
-		}
-		if(lastChild == MAX_CHILDREN){
-			return -1;
-		}
-
-		childrenIDs[lastChild]=id;
-		childrenSum[lastChild]=0;
-		childrenSumSquared[lastChild]=0;
-		childrenNum[lastChild]=0;
-		childrenMax[lastChild] =0;
-
-		return lastChild++;
-	}	
 	
 	
 	void setRoutingSendBusy(bool state)
@@ -332,85 +313,157 @@ implementation
 		}		
 	}
 	//Event that handles how the epochtimer works
+	//CHANGED IN PART 2
 	event void EpochTimer.fired()
 	{
 		//Initializing the variables we need to use for the timer events
 		error_t enqueueDone;
 		uint8_t minVal, maxVal;
 
-		uint16_t total_sum = 0;
-		uint32_t total_sum_squared = 0;
-		uint8_t total_count = 0;
-		uint8_t total_max = 0;
-
-		float var,avg;
+		//Add the totalMask variable where we store what nodes offered a value
+		uint64_t totalMask = 0;
 
 		message_t tmp;
-		SumMsg* sumpkt;
-		AvgMsg* avgpkt;
-		VarMsg* varpkt;
-		MaxMsg* maxpkt;
+		//We removed the different kinds of messages and added the secure msg
+		Secure_My_MSG* spkt;
 
 		uint8_t i;
+		uint16_t id;
+
+		currentEpoch++;
 
 		//Check if this node is the root
 		if(TOS_NODE_ID == 0){
-			//Switch for the query type to see what the task is
-				switch (currentQueryType){
-					case 1: //SUM
-						for(i=0;i<lastChild;i++){
-							total_sum += childrenSum[i]; //Add all the children's sum to find the total
-						}
-						dbg("Project", "We have reached the root!! Total_sum = %u\n ", total_sum);
-						break;
-					case 2: //AVG
-						for(i=0;i<lastChild;i++){
-							//Find the sum like before and count the number of children this node has
-							total_sum += childrenSum[i];
-							total_count += childrenNum[i];
-						}
+			//Create the variables used to calculate and decrypt the message
+			mpz_t totalC, childC, Kt, invKt, kit, ss, sumK, expectedSS, M, recoveredSS;
+			unsigned long total_sum = 0, total_count = 0, total_sum_sq = 0;
+			float avg, var;
 
-						if (total_count == 0)  //den uparxei dendro
-						{
-							dbg("Project","No children found!!\n ");
-							return;
-						}
+			//Initialize all the mpz_t variables
+			mpz_init_set_ui(totalC, 0);
+			mpz_init(childC);
+			mpz_init(Kt);
+			mpz_init(invKt);
+			mpz_init(kit);
+			mpz_init(ss);
+			mpz_init_set_ui(sumK, 0);
+			mpz_init_set_ui(expectedSS, 0);
+			mpz_init(M);
+			mpz_init(recoveredSS);
 
-						//Calculate the average
-						avg = (float)total_sum/total_count;
-						dbg("Project", "Root Message: Total_Average = %f\n ", avg);
-						break;
+			//For each child that reported sum all cyphertexts and add them to the totalMask
+			for (i = 0; i < lastChild; i++) {
+				if (childReported[i]) {
+					//converts the array value of the cipher into an mpz_t integer so we can do calculations on it
+					mpz_import(childC, 32, -1, 1, -1, 0, childrenCipher[i]);
+					mpz_add(totalC, totalC, childC);
+					mpz_mod(totalC, totalC, primeP);
+					//OR logic calculation to have the bit 1 only on children that reported
+					totalMask |= childrenMask[i];
+					childReported[i] = FALSE; // Reset for next epoch
+				}
+			}
+			
+			//Check if no children reported
+			if (totalMask == 0) {
+				dbg("Project", "Epoch %u: No children reported!\n", currentEpoch);
+			} else {
+				//Compute the values K_t, sum(k_it) and sum(ss_it) for nodes in the totalMask
+				computeEpochMasterKey(currentEpoch, Kt);
+				//Loop for each Node id 
+				for(id = 1; id < MAX_NODES; id++){
+					//Check if the node contributed using the mask
+					if(totalMask & (1ULL << id)){
+						//Compute the node keys
+						computeNodeKeys(id, currentEpoch, kit, ss);
+						//sum all the other values
+						mpz_add(sumK, sumK, kit);
+						mpz_mod(sumK, sumK, primeP);
+						mpz_add(expectedSS, expectedSS, ss);
+					}
+				}
 
-					case 3://VARIANCE
-						for(i=0;i<lastChild;i++){
-							//Find the sum and count like before and add all the squares of the measurements
-							total_sum += childrenSum[i];
-							total_count += childrenNum[i];
-							total_sum_squared += childrenSumSquared[i];
-						}
-						if (total_count == 0)  //den uparxei dendro
-						{
-							dbg("Project", "No children found!!\n ");
-							return;
-						}
-						//Calculate the variance using the formula
-						avg = (float)total_sum/(float)total_count;
-						var = ((float)total_sum_squared/(float)total_count) - (float)(avg * avg);
-						dbg("Project","Root Message: Total_Variance = %f\n", var);
-						break;
-					case 4://MAX
-						for(i=0; i<lastChild;i++){
-							if(childrenMax[i]>total_max){
-								//compare each child max with the rest to find the total max
-								total_max = childrenMax[i];
+				//Decrypt the message
+				//M = ((totalC - sumK) * K_t^{-1}) mod p 
+				mpz_sub(M, totalC, sumK);
+				mpz_mod(M, M, primeP);
+				mpz_invert(invKt, Kt, primeP);
+				mpz_mul(M, M, invKt);
+				mpz_mod(M, M, primeP);
+
+				//Verify the integrity of the sender
+				//the lower 21bytes must equal sum(ss_it)
+				mpz_tdiv_r_2exp(recoveredSS, M, 168);
+				if (mpz_cmp(recoveredSS, expectedSS) != 0) {
+					dbg("Project", "Epoch %u: INTEGRITY CHECK FAILED!\n", currentEpoch);
+				} else {
+					// Shift right 21bytes to access the data since we confirmed the integrity
+					mpz_tdiv_q_2exp(M, M, 168);
+
+					switch (currentQueryType) {
+						case 1: // SECURE SUM
+							total_sum = mpz_get_ui(M);
+							dbg("Project", "Epoch %u [VERIFIED]: Secure Total_Sum = %lu\n",
+							    currentEpoch, total_sum);
+							break;
+
+						case 2: // SECURE AVG
+							//When we calculate the average we save the count in 1 Byte
+							//After the shift right we did that 1 byte is at the LSB side and as such we grab it
+							total_count = mpz_get_ui(M) & 0xFF;
+							//Shift right after we grab the count
+							mpz_tdiv_q_2exp(M, M, 8);
+							//Grab the Sum 10Bytes
+							total_sum = mpz_get_ui(M);
+
+							//Check to avoid division with 0
+							if (total_count > 0) {
+								//Perform the division and print the result
+								avg = (float)total_sum / (float)total_count;
+								dbg("Project", "Epoch %u [VERIFIED]: Secure Total_Average = %f (sum=%lu, count=%lu)\n",
+								    currentEpoch, avg, total_sum, total_count);
 							}
-						}
-						dbg("Project", "Root Message: Total_Max = %u\n", total_max);
-						break;
-					default:
-						dbg("Project", "Epoch Timer Fired current query type bugged.\n");
-						break;
-				}	
+							break;
+
+						case 3: // SECURE VARIANCE
+							//Count is once again the last byte after the shift right
+							total_count = mpz_get_ui(M) & 0xFF;
+							//We shift right again to remove it from M
+							mpz_tdiv_q_2exp(M, M, 8);
+							//We grab the total_sum whhich is the next 2 bytes from the right
+							total_sum = mpz_get_ui(M) & 0xFFFF;
+							//Finally we shift right for 2 bytes
+							mpz_tdiv_q_2exp(M, M, 16);
+							//And we grab the final 8 bytes of the message which contain the sum squared
+							total_sum_sq = mpz_get_ui(M);
+
+							//We perform a check to avoid division with 0
+							if (total_count > 0) {
+								//Perform calculations and print the result
+								avg = (float)total_sum / (float)total_count;
+								var = ((float)total_sum_sq / (float)total_count) - (avg * avg);
+								dbg("Project", "Epoch %u [VERIFIED]: Secure Total_Variance = %f (sum=%lu, sumSq=%lu, count=%lu)\n",
+								    currentEpoch, var, total_sum, total_sum_sq, total_count);
+							}
+							break;
+
+						default:
+							dbg("Project", "Epoch %u: Unknown query type %u\n", currentEpoch, currentQueryType);
+							break;
+					}
+				}
+			}	
+			//Clear all the variables we used before and return since its the root node
+			mpz_clear(totalC);
+			mpz_clear(childC);
+			mpz_clear(Kt);
+			mpz_clear(invKt);
+			mpz_clear(kit);
+			mpz_clear(ss);
+			mpz_clear(sumK);
+			mpz_clear(expectedSS);
+			mpz_clear(M);
+			mpz_clear(recoveredSS);
 			return;
 		}
 
@@ -436,88 +489,133 @@ implementation
 		}
 
 		//dbg("Project", "Node %u (parent %d, depth %u): meas=%u\n", TOS_NODE_ID, parentID, curdepth, currentMeasurement);
-		//Measure the local measurement using the children data if not the root
-		switch (currentQueryType) {
-			case 1: // SUM
-				sumpkt = (SumMsg*) (call MyMSG_Packet.getPayload(&tmp, sizeof(SumMsg)));
-				if (sumpkt == NULL) return;
+		//Open brackets to enable variable declarations after the beginning of a function
+		{
+			//Declare and initialize the variables needed for encryption purposes
+			mpz_t m, field, Kt, kit, ss, myC, childC;
+			uint8_t exportBuf[32];
 
-				for (i = 0; i < lastChild; i++) {
-					total_sum += childrenSum[i];
-				}
-				atomic {
-					sumpkt->sum = total_sum + currentMeasurement;
-				}
-				call MyMSG_AMPacket.setDestination(&tmp, parentID);
-				call MyMSG_Packet.setPayloadLength(&tmp, sizeof(SumMsg));
-				break;
+			mpz_init(m);
+			mpz_init(field);
+			mpz_init(Kt);
+			mpz_init(kit);
+			mpz_init(ss);
+			mpz_init(myC);
+			mpz_init(childC);
 
-			case 2: // AVG
-				avgpkt = (AvgMsg*) (call MyMSG_Packet.getPayload(&tmp, sizeof(AvgMsg)));
-				if (avgpkt == NULL) return;
+			//Compute the needed keys of the epoch to be able to encrypt the message
+			computeEpochMasterKey(currentEpoch, Kt);
+			computeNodeKeys(TOS_NODE_ID, currentEpoch, kit, ss);
 
-				for (i = 0; i < lastChild; i++) {
-					total_sum += childrenSum[i];
-					total_count += childrenNum[i];
-				}
-				atomic {
-					avgpkt->sum = total_sum + currentMeasurement;
-					avgpkt->count = total_count + 1;
-				}
-				call MyMSG_AMPacket.setDestination(&tmp, parentID);
-				call MyMSG_Packet.setPayloadLength(&tmp, sizeof(AvgMsg));
-				break;
+			//We set the lower 20 bytes to the SS 
+			mpz_set(m, ss);
 
-			case 3: // VARIANCE
-				varpkt = (VarMsg*) (call MyMSG_Packet.getPayload(&tmp, sizeof(VarMsg)));
-				if (varpkt == NULL) return;
+			//switch between the query types
+			switch (currentQueryType) {
+				case 1: // SECURE SUM
+					mpz_set_ui(field, currentMeasurement);
+					//Move the current measurement to the first 11 Bytes from the left
+					mpz_mul_2exp(field, field, 168);
+					
+					//Then add them to have the encrypted message where the first 11 bytes is the total_sum
+					//the next 1 byte is the carry guard and the final 20 bytes is the ss
+					mpz_add(m, m, field);
+					break;
 
-				for (i = 0; i < lastChild; i++) {
-					total_sum += childrenSum[i];
-					total_sum_squared += childrenSumSquared[i];
-					total_count += childrenNum[i];
-				}
-				atomic {
-					varpkt->sum = total_sum + currentMeasurement;
-					varpkt->sumSq = total_sum_squared + ((uint32_t)currentMeasurement * (uint32_t)currentMeasurement);
-					varpkt->count = total_count + 1;
-				}
-				call MyMSG_AMPacket.setDestination(&tmp, parentID);
-				call MyMSG_Packet.setPayloadLength(&tmp, sizeof(VarMsg));
-				break;
+				case 2: // SECURE AVG
+					//Set the count = 1
+					mpz_set_ui(field, 1);
 
-			case 4: // MAX
-				maxpkt = (MaxMsg*) (call MyMSG_Packet.getPayload(&tmp, sizeof(MaxMsg)));
-				if (maxpkt == NULL) return;
+					//rotate left until we reach the 168th position of the 255 bit message
+					mpz_mul_2exp(field, field, 168);
+					//add the count to the message
+					mpz_add(m, m, field);
 
-				for (i = 0; i < lastChild; i++) {
-					if (childrenMax[i] > total_max) {
-						total_max = childrenMax[i];
-					}
-				}
-				if (currentMeasurement > total_max) {
-					total_max = currentMeasurement;
-				}
-				atomic {
-					maxpkt->max = total_max; 
-				}
-				call MyMSG_AMPacket.setDestination(&tmp, parentID);
-				call MyMSG_Packet.setPayloadLength(&tmp, sizeof(MaxMsg));
-				break;
+					//Do the same as in secure sum for the current measurement but now on the first 10 bytes since 1 byte is for the count in this case
+					mpz_set_ui(field, currentMeasurement);
+					mpz_mul_2exp(field, field, 176);
+					mpz_add(m, m, field);
+					break;
 
-			default:
-				return;
-		}
-		//Put the packet in the queue and transmit it if the queue was empty
-		enqueueDone = call MyMSGSendQueue.enqueue(tmp);
-		if (enqueueDone == SUCCESS) {
-			if (call MyMSGSendQueue.size() == 1) {
-				post sendMyMSGTask();
+				case 3: // SECURE VARIANCE
+					//Save the count again at bit 168 until 175
+					mpz_set_ui(field, 1);
+					mpz_mul_2exp(field, field, 168);
+					mpz_add(m, m, field);
+
+					//Save the current measurement on bits 176 until 191 
+					mpz_set_ui(field, currentMeasurement);
+					mpz_mul_2exp(field, field, 176);
+					mpz_add(m, m, field);
+
+					//Calculate the sum squared and save it on bits 192 until 255 first 8 bytes from the left
+					mpz_set_ui(field, (unsigned long)currentMeasurement * (unsigned long)currentMeasurement);
+					mpz_mul_2exp(field, field, 192);
+					mpz_add(m, m, field);
+					break;
+
+				default:
+					mpz_clear(m);
+					mpz_clear(field);
+					mpz_clear(Kt);
+					mpz_clear(kit);
+					mpz_clear(ss);
+					mpz_clear(myC);
+					mpz_clear(childC);
+					return;
 			}
-		} else {
-			dbg("Project", "Message failed to be enqueued in MyMSGSendQueue!\n");
+			//Perform the encryption using the epoch keys
+			mpz_mul(myC, Kt, m);
+			mpz_add(myC, myC, kit);
+			mpz_mod(myC, myC, primeP);
+
+			//Add the child node on the total mask to use on root
+			totalMask = (1ULL << TOS_NODE_ID);
+
+			//Add the ciphers from all children that reported this epoch
+			for (i = 0; i < lastChild; i++) {
+				if (childReported[i]) {
+					//Grab the children info from the array
+					mpz_import(childC, 32, -1, 1, -1, 0, childrenCipher[i]);
+					mpz_add(myC, myC, childC);
+					mpz_mod(myC, myC, primeP);
+					//OR logic calculation to have the bit 1 only on children
+					totalMask |= childrenMask[i];
+					childReported[i] = FALSE; // Reset for next epoch
+				}
+			}
+
+			//Initialize the exportBuf array
+			memset(exportBuf, 0, 32);
+
+			//Export the mpz_t value into the array
+			mpz_export(exportBuf, NULL, -1, 1, -1, 0, myC);
+
+			//Create the secure mesage packet
+			spkt = (Secure_My_Msg*)(call MyMSG_Packet.getPayload(&tmp, sizeof(Secure_My_Msg)));
+			
+			//If it was successfully created then set its values as calculated above
+			if (spkt != NULL) {
+				atomic {
+					memcpy((void*)spkt->m_it, exportBuf, 32);
+					spkt->nodeMask = totalMask;
+				}
+				call MyMSG_AMPacket.setDestination(&tmp, parentID);
+				call MyMSG_Packet.setPayloadLength(&tmp, sizeof(Secure_My_Msg));
+
+				enqueueDone = call MyMSGSendQueue.enqueue(tmp);
+				if (enqueueDone == SUCCESS && call MyMSGSendQueue.size() == 1) {
+					post sendMyMSGTask();
+				}
+			}
+			mpz_clear(m);
+			mpz_clear(field);
+			mpz_clear(Kt);
+			mpz_clear(kit);
+			mpz_clear(ss);
+			mpz_clear(myC);
+			mpz_clear(childC);
 		}
-		
 	}
 	
 	event void RoutingAMSend.sendDone(message_t * msg , error_t err)
@@ -650,7 +748,8 @@ implementation
 		}
 	}
 
-	//This task receives the incoming data and processes them depending on the payload length
+	//This task receives the incoming data and puts them in the local arrays
+	//CHANGED FOR PART 2 
 	task void receiveMyTask()
 	{
 		//Initialize the variables for the task receive task
@@ -658,7 +757,7 @@ implementation
 		uint8_t len;
 		uint16_t sourceID;
 		int8_t childIdx;
-		void* payload;
+		Secure_My_MSG* msg;
 
 		if (call MyMSGReceiveQueue.empty())
 		{
@@ -668,12 +767,18 @@ implementation
 		radioDataRecPkt = call MyMSGReceiveQueue.dequeue();
 		sourceID = call MyMSG_AMPacket.source(&radioDataRecPkt);
 		len = call MyMSG_Packet.payloadLength(&radioDataRecPkt);
-		payload = call MyMSG_Packet.getPayload(&radioDataRecPkt, len);
 
-		if (payload == NULL)
+		if (len != sizeof(Secure_My_MSG))
 		{
+			dbg("Project", "receiveMyTask(): Unexpected payload length.");
 			return;
 		}
+
+		msg = (Secure_My_MSG*)(call MyMSG_Packet.getPayload(&radioDataRecPkt, len));
+		if(msg==NULL){
+			return;
+		}
+
 
 		childIdx = findChildId(sourceID);
 		if (childIdx < 0)
@@ -682,40 +787,11 @@ implementation
 			return;
 		}
 
-		//We use switch case to find what the query is using the size of the payload
-		switch (len)
-		{
-			case sizeof(MaxMsg): // len == 1
-			{
-				MaxMsg* msg = (MaxMsg*)payload;
-				childrenMax[childIdx] = msg->max;
-				break;
-			}
-			case sizeof(SumMsg): // len == 2
-			{
-				SumMsg* msg = (SumMsg*)payload;
-				childrenSum[childIdx] = msg->sum;
-				break;
-			}
-			case sizeof(AvgMsg): // len == 3
-			{
-				AvgMsg* msg = (AvgMsg*)payload;
-				childrenSum[childIdx] = msg->sum;
-				childrenNum[childIdx] = msg->count;
-				break;
-			}
-			case sizeof(VarMsg): // len == 7
-			{
-				VarMsg* msg = (VarMsg*)payload;
-				childrenSum[childIdx] = msg->sum;
-				childrenSumSquared[childIdx] = msg->sumSq;
-				childrenNum[childIdx] = msg->count;
-				break;
-			}
-			default:
-				dbg("SRTreeC", "receiveMyTask(): Unexpected payload len=%u from node %u\n", len, sourceID);
-				return;
-		}
+		//We swap the switch case we had before since the msg is standard size now
+		//Instead we just pass the entire payload inside our local variable arrays
+		memcpy(childrenCipher[childIdx], (const void*)msg->m_it, 32);
+		childrenMask[childIdx] = msg->nodeMask;
+		childReported[childIdx] = TRUE;
 
 		dbg("SRTreeC", "receiveMyTask(): Updated child slot %d (node %u) for len=%u\n", childIdx, sourceID, len);
 	}
