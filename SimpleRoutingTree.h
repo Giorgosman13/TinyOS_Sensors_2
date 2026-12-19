@@ -2,6 +2,14 @@
 #define SIMPLEROUTINGTREE_H
 
 
+//Actual number of nodes in THIS run's topology (root + sensors), e.g. 8 for topology.txt.
+//Must match whatever topology file mySimulation.py loads for this run - the paper's querier
+//is set up in advance knowing the real set of registered sources, it never discovers it.
+//MAX_NODES below stays at 64 only as the assignment's buffer-sizing upper bound.
+#ifndef NUM_SOURCES
+#define NUM_SOURCES 64
+#endif
+
 enum{
 	//Created new channel ID to seperate the new message type
 	AM_MYMSG=13,
@@ -28,11 +36,11 @@ typedef nx_struct RoutingMsg
     nx_uint8_t epochDuration;  // We take the time in seconds and then we convert it inside the node into miliseconds to do calculations
 } RoutingMsg;
 
-//Added new message packet where we have the 32byte cipher text and the nodeMask which is the way the parent node
-//will know the nodes that sent the message so it is able to be deciphered. 
+//Added new message packet: the 32-byte PSR ciphertext, exactly matching the paper's message format (Fig. 2).
+//No separate node-identity field: the root assumes all NUM_SOURCES-1 sources contribute every epoch,
+//the same way the querier in the paper sums shares for all N registered sources unconditionally.
 typedef nx_struct Secure_My_MSG
 {
 	nx_uint8_t m_it[32];
-	nx_uint_64_t nodeMask;
 }Secure_My_MSG;
 #endif
